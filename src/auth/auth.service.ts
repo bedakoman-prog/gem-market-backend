@@ -1,10 +1,11 @@
-import { BadRequestException, ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
 import * as crypto from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
-import { OtpService } from './otp.service';
+import { OtpSendError, OtpService } from './otp.service';
+import { normalizeEmail, normalizePhone, phoneVariants, samePhone } from '../common/phone';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
@@ -17,6 +18,8 @@ interface TokenPair {
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger('Auth');
+
   constructor(
     private prisma: PrismaService,
     private otp: OtpService,
@@ -26,41 +29,32 @@ export class AuthService {
 
   // POST /auth/otp/request — section 4 : inscription/connexion par téléphone + SMS.
   async requestOtp(phone: string): Promise<{ sent: true; expiresInSeconds: number }> {
-    const code = this.otp.generateCode();
-    const expiresAt = new Date(Date.now() + this.otp.ttl * 1000);
-
-    await this.prisma.otpCode.create({
-      data: { phone, code, expiresAt },
-    });
-
-    await this.otp.sendCode(phone, code);
+    try {
+      await this.otp.start(normalizePhone(phone), 'login');
+    } catch (err) {
+      if (err instanceof OtpSendError) throw new BadRequestException(err.message);
+      throw err;
+    }
     return { sent: true, expiresInSeconds: this.otp.ttl };
   }
 
   // POST /auth/otp/verify — vérifie le code, crée le compte au premier passage,
   // renvoie une paire access/refresh token.
   async verifyOtp(phone: string, code: string, name?: string): Promise<TokenPair & { userId: string }> {
-    const otpRecord = await this.prisma.otpCode.findFirst({
-      where: { phone, code, consumed: false, expiresAt: { gt: new Date() } },
-      orderBy: { createdAt: 'desc' },
-    });
+    // Lève une erreur si le code est faux/expiré/a épuisé ses essais. Seul un
+    // code demandé pour la connexion est accepté ici (pas un code de reset).
+    const canonical = normalizePhone(phone);
+    await this.otp.verify(canonical, code, 'login');
 
-    if (!otpRecord) {
-      throw new BadRequestException('Code invalide ou expiré');
-    }
-
-    await this.prisma.otpCode.update({
-      where: { id: otpRecord.id },
-      data: { consumed: true },
-    });
-
-    let user = await this.prisma.user.findUnique({ where: { phone } });
+    // Le compte peut avoir été enregistré sous une ancienne forme du numéro
+    // (sans le 0, avec "00"…) : on le cherche sous toutes ses formes.
+    let user = await this.prisma.user.findFirst({ where: { phone: { in: phoneVariants(phone) } } });
     if (!user) {
       user = await this.prisma.user.create({
         // `verified` reste à false par défaut (voir register() plus haut) :
         // avoir confirmé son numéro par OTP ne prouve pas que la boutique est
         // réelle, seule une vérification par un modérateur le fait.
-        data: { phone, name: name?.trim() || 'Nouvel utilisateur' },
+        data: { phone: canonical, name: name?.trim() || 'Nouvel utilisateur' },
       });
     }
     this.assertNotSuspended(user);
@@ -74,9 +68,13 @@ export class AuthService {
   // SMS pour l'inscription : aucun fournisseur SMS réel n'est branché en Phase 0
   // (voir otp.service.ts), donc le code n'arrivait jamais aux utilisateurs.
   async register(dto: RegisterDto): Promise<TokenPair & { userId: string }> {
+    // E-mail en minuscules et numéro sous forme canonique (voir common/phone.ts)
+    // pour que la connexion et la réinitialisation retrouvent toujours le compte.
+    const email = normalizeEmail(dto.email);
+    const phone = normalizePhone(dto.phone);
     const [existingEmail, existingPhone] = await Promise.all([
-      this.prisma.user.findUnique({ where: { email: dto.email } }),
-      this.prisma.user.findUnique({ where: { phone: dto.phone } }),
+      this.prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } }),
+      this.prisma.user.findFirst({ where: { phone: { in: phoneVariants(dto.phone) } } }),
     ]);
     if (existingEmail) {
       throw new ConflictException('Un compte existe déjà avec cet email');
@@ -88,8 +86,8 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(dto.password, 10);
     const user = await this.prisma.user.create({
       data: {
-        phone: dto.phone,
-        email: dto.email,
+        phone,
+        email,
         passwordHash,
         name: dto.name,
         country: dto.country,
@@ -108,7 +106,11 @@ export class AuthService {
 
   // POST /auth/login — connexion par email + mot de passe.
   async login(dto: LoginDto): Promise<TokenPair & { userId: string }> {
-    const user = await this.prisma.user.findUnique({ where: { email: dto.email } });
+    // Insensible aux majuscules : "Gemagbatia@…" et "gemagbatia@…" désignent
+    // le même compte (avant, une majuscule différente bloquait la connexion).
+    const user = await this.prisma.user.findFirst({
+      where: { email: { equals: normalizeEmail(dto.email), mode: 'insensitive' } },
+    });
     if (!user || !user.passwordHash) {
       throw new UnauthorizedException('Email ou mot de passe incorrect');
     }
@@ -137,36 +139,43 @@ export class AuthService {
   // comptes enregistrés ; seul le titulaire, qui reçoit le code sur SON
   // téléphone, peut passer à l'étape 2.
   async requestPasswordReset(dto: RequestPasswordResetDto): Promise<{ sent: true; expiresInSeconds: number }> {
-    const user = await this.prisma.user.findFirst({ where: { phone: dto.phone, email: dto.email } });
-    if (user) {
-      this.assertNotSuspended(user);
-      const code = this.otp.generateCode();
-      const expiresAt = new Date(Date.now() + this.otp.ttl * 1000);
-      await this.prisma.otpCode.create({ data: { phone: dto.phone, code, expiresAt, userId: user.id } });
-      await this.otp.sendCode(dto.phone, code);
+    const user = await this.findUserForReset(dto.phone, dto.email);
+    // Compte suspendu : on ne lève pas d'erreur ici (ça révélerait que le
+    // compte existe) — on n'envoie simplement rien. confirm refusera de toute
+    // façon via assertNotSuspended.
+    if (user && !user.suspended) {
+      try {
+        // Le code est rattaché au numéro du compte (forme canonique), pas au
+        // texte tapé : l'étape 2 fonctionne quel que soit le format saisi.
+        await this.otp.start(normalizePhone(user.phone), 'reset', user.id);
+      } catch (err) {
+        // Échec d'envoi du SMS : on le journalise sans le dire à l'appelant,
+        // sinon la différence de réponse révélerait que le compte existe.
+        if (!(err instanceof OtpSendError)) throw err;
+        this.logger.warn(`Réinitialisation : SMS non envoyé (${err.message})`);
+      }
     }
     // Réponse identique que le compte existe ou non — évite de laisser un
     // attaquant vérifier quelles paires phone+email sont inscrites.
     return { sent: true, expiresInSeconds: this.otp.ttl };
   }
 
-  // POST /auth/reset-password/confirm — étape 2/2. Exige le code OTP envoyé
-  // à l'étape 1 en plus de phone+email+nouveau mot de passe.
+  // POST /auth/reset-password/confirm — étape 2/2. Exige le code reçu par SMS
+  // à l'étape 1 en plus de phone+email+nouveau mot de passe. Le code doit
+  // avoir été demandé pour une réinitialisation (pas pour une connexion), pour
+  // CE compte, et chaque code n'autorise que 5 essais (voir OtpService.verify).
   async confirmPasswordReset(dto: ResetPasswordDto): Promise<TokenPair & { userId: string }> {
-    const user = await this.prisma.user.findFirst({ where: { phone: dto.phone, email: dto.email } });
+    const user = await this.findUserForReset(dto.phone, dto.email);
     if (!user) {
-      throw new BadRequestException("Aucun compte ne correspond à ce numéro de téléphone et cet email.");
+      // Même message qu'un code faux : ne confirme pas l'existence du compte.
+      throw new BadRequestException('Code invalide ou expiré. Demandez un nouveau code.');
     }
     this.assertNotSuspended(user);
 
-    const otpRecord = await this.prisma.otpCode.findFirst({
-      where: { phone: dto.phone, code: dto.code, consumed: false, expiresAt: { gt: new Date() } },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (!otpRecord) {
-      throw new BadRequestException('Code invalide ou expiré.');
+    const { userId } = await this.otp.verify(normalizePhone(user.phone), dto.code, 'reset');
+    if (userId !== user.id) {
+      throw new BadRequestException('Code invalide ou expiré. Demandez un nouveau code.');
     }
-    await this.prisma.otpCode.update({ where: { id: otpRecord.id }, data: { consumed: true } });
 
     const passwordHash = await bcrypt.hash(dto.newPassword, 10);
     await this.prisma.user.update({ where: { id: user.id }, data: { passwordHash } });
@@ -174,6 +183,16 @@ export class AuthService {
 
     const tokens = await this.issueTokens(user.id, user.phone);
     return { ...tokens, userId: user.id };
+  }
+
+  // Retrouve le compte d'une demande "mot de passe oublié" : e-mail sans tenir
+  // compte des majuscules, puis numéro comparé sous forme canonique (avec ou
+  // sans espaces, "00" ou "+", 0 initial ivoirien présent ou non).
+  private async findUserForReset(phone: string, email: string) {
+    const candidates = await this.prisma.user.findMany({
+      where: { email: { equals: normalizeEmail(email), mode: 'insensitive' } },
+    });
+    return candidates.find((u: { phone: string }) => samePhone(u.phone, phone)) ?? null;
   }
 
   // POST /auth/refresh — le refresh token est stocké haché côté serveur pour

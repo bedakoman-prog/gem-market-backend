@@ -29,6 +29,14 @@ services:
         value: 30d
       - key: OTP_PROVIDER
         value: console
+      # Envoi réel des SMS (Twilio Verify) : valeurs à saisir à la main dans
+      # Render → Environment (sync: false = jamais écrites dans ce fichier).
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_VERIFY_SERVICE_SID
+        sync: false
       - key: OTP_CODE_TTL_SECONDS
         value: "300"
       - key: PAYMENT_DEFAULT_PROVIDER

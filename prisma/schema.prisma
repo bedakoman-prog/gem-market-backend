@@ -177,14 +177,22 @@ model PushSubscription {
 model OtpCode {
   id        String   @id @default(uuid())
   phone     String
+  // Empreinte SHA-256 du code (jamais le code en clair) en mode console ;
+  // vide avec Twilio Verify, qui garde lui-même le code.
   code      String
   userId    String?  @map("user_id")
   user      User?    @relation(fields: [userId], references: [id])
   consumed  Boolean  @default(false)
+  // Usage du code : "login" (connexion/inscription par SMS) ou "reset"
+  // (mot de passe oublié). Un code n'est accepté que pour son usage.
+  purpose   String   @default("login")
+  // Nombre de codes faux saisis : au 5e, le code est grillé (OtpService).
+  attempts  Int      @default(0)
   expiresAt DateTime @map("expires_at")
   createdAt DateTime @default(now()) @map("created_at")
 
   @@index([phone])
+  @@index([phone, purpose])
   @@map("otp_codes")
 }
 

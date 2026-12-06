@@ -28,7 +28,18 @@ export class ListingsController {
           return this.listingsService.findMine(user.id);
     }
   
-    @Public()
+  // Aperçu public d'une annonce pour les moteurs de recherche et les partages
+  // (titre, prix, ville, 1re photo) — utilisé par le frontend pour générer un
+  // titre/description propres à chaque annonce. Ne compte PAS de vue (sinon
+  // chaque passage de Google gonflerait le compteur) et ne renvoie rien pour
+  // une annonce non publiée.
+  @Public()
+  @Get('listings/:id/preview')
+  preview(@Param('id') id: string) {
+    return this.listingsService.findPublicPreview(id);
+  }
+
+  @Public()
   @Get('listings/:id')
   findOne(@Param('id') id: string) {
     return this.listingsService.findOneAndCountView(id);

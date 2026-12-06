@@ -81,6 +81,27 @@ export class ListingsService {
     return this.findOne(id);
   }
 
+  // Voir ListingsController.preview : champs strictement publics, annonces
+  // actives uniquement, sans incrémenter le compteur de vues.
+  async findPublicPreview(id: string) {
+    const listing = await this.prisma.listing.findFirst({
+      where: { id, status: ListingStatus.active },
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        priceFcfa: true,
+        type: true,
+        categoryId: true,
+        createdAt: true,
+        seller: { select: { name: true, shopName: true, city: true, country: true } },
+        media: { where: { type: 'photo' }, orderBy: { position: 'asc' }, take: 1, select: { url: true } },
+      },
+    });
+    if (!listing) throw new NotFoundException('Annonce introuvable');
+    return listing;
+  }
+
   async findMine(sellerId: string) {
     const listings = await this.prisma.listing.findMany({ where: { sellerId }, include: LISTING_INCLUDE, orderBy: { createdAt: 'desc' } });
     return this.attachSellerRatings(listings);
